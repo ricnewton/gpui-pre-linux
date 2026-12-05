@@ -500,10 +500,32 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceKind {
+    VerifiedClipboard(String),
     Clipboard,
     Drag,
+}
+
+struct VerifiedPublicationLease {
+    client: Rc<RefCell<WaylandClientState>>,
+    source: wl_data_source::WlDataSource,
+    token: String,
+}
+impl Drop for VerifiedPublicationLease {
+    fn drop(&mut self) {
+        // Keep a selected immutable source alive for ordinary and foreign Paste.
+        // Unselected/ignored requests must not accumulate their large payloads.
+        if !self
+            .client
+            .borrow_mut()
+            .clipboard
+            .retire_pending_verification(&self.token)
+            && self.source.is_alive()
+        {
+            self.source.destroy();
+        }
+    }
 }
 
 pub(crate) struct ExternalDrag {
@@ -772,6 +794,9 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.keyboard_focused_window = Some(window);
+        }
+        if state.keyboard_focused_window.is_none() {
+            state.clipboard.verified_focus_lost();
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
@@ -1432,6 +1457,110 @@ impl WaylandConnection {
         }
     }
 
+    pub(crate) fn publish_verified_clipboard(
+        &self,
+        bytes: std::sync::Arc<[u8]>,
+        transfer: std::sync::Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> crate::linux::verified_clipboard::TransferFuture {
+        use crate::linux::verified_clipboard::{
+            VerifiedClipboardError as E, failed, transfer_error,
+        };
+        let mut state = self.0.borrow_mut();
+        if state.keyboard_focused_window.is_none() {
+            return failed(E::MissingFocus);
+        }
+        let (Some(manager), Some(device)) = (
+            state.globals.data_device_manager.clone(),
+            state.data_device.clone(),
+        ) else {
+            return failed(E::Unavailable);
+        };
+        let Some(serial) = state.serial_tracker.selection_serial() else {
+            return failed(E::MissingSerial);
+        };
+        if let Err(error) = transfer.check() {
+            return failed(error);
+        }
+        let source = manager.create_data_source(
+            &state.globals.qh,
+            DataSourceKind::VerifiedClipboard(transfer.token.clone()),
+        );
+        let (marker, ready) = match state.clipboard.stage_verified(bytes, transfer.clone()) {
+            Ok(staged) => staged,
+            Err(error) => {
+                source.destroy();
+                return failed(error);
+            }
+        };
+        for mime in TEXT_MIME_TYPES {
+            source.offer(mime.to_string());
+        }
+        source.offer(marker);
+        device.set_selection(Some(&source), serial.as_raw());
+        if let Err(error) = state.clipboard.flush_verified() {
+            state.clipboard.cancel_verified_source(&transfer.token);
+            source.destroy();
+            return failed(error);
+        }
+        let lease = VerifiedPublicationLease {
+            client: self.0.clone(),
+            source,
+            token: transfer.token.clone(),
+        };
+        let client = self.0.clone();
+        Box::pin(async move {
+            let _lease = lease;
+            let ready =
+                futures::future::select(ready, Box::pin(smol::Timer::at(transfer.deadline))).await;
+            match ready {
+                futures::future::Either::Left((result, _)) => result.map_err(transfer_error)??,
+                futures::future::Either::Right(_) => return Err(E::Deadline),
+            }
+            transfer.check()?;
+            Self::read_verified_clipboard_from(client, transfer).await
+        })
+    }
+    pub(crate) fn read_verified_clipboard(
+        &self,
+        transfer: std::sync::Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> crate::linux::verified_clipboard::TransferFuture {
+        Self::read_verified_clipboard_from(self.0.clone(), transfer)
+    }
+    fn read_verified_clipboard_from(
+        client: Rc<RefCell<WaylandClientState>>,
+        transfer: std::sync::Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> crate::linux::verified_clipboard::TransferFuture {
+        use crate::linux::verified_clipboard::{VerifiedClipboardError as E, failed};
+        let mut state = client.borrow_mut();
+        let Some(focus) = state
+            .keyboard_focused_window
+            .as_ref()
+            .map(|window| window.handle())
+        else {
+            return failed(E::MissingFocus);
+        };
+        let generation = state.clipboard.verified_generation();
+        let read = state.clipboard.read_verified(transfer.clone());
+        drop(state);
+        Box::pin(async move {
+            let bytes = read.await?;
+            transfer.check()?;
+            let state = client.borrow();
+            if state
+                .keyboard_focused_window
+                .as_ref()
+                .map(|window| window.handle())
+                != Some(focus)
+            {
+                return Err(E::MissingFocus);
+            }
+            if state.clipboard.verified_generation() != generation {
+                return Err(E::Replaced);
+            }
+            Ok(bytes)
+        })
+    }
+
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
         self.0.borrow_mut().clipboard.read_primary()
     }
@@ -2005,6 +2134,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 this.handle_keyboard_layout_change();
             }
             wl_keyboard::Event::Enter { surface, .. } => {
+                state.clipboard.verified_focus_lost();
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.enter_token = Some(());
 
@@ -2014,6 +2144,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
+                state.clipboard.verified_focus_lost();
                 let keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.keyboard_focused_window = None;
                 state.enter_token.take();
@@ -2788,11 +2919,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             }
             wl_data_device::Event::Selection { id: data_offer } => {
                 if let Some(offer) = data_offer {
-                    let offer = state
-                        .data_offers
-                        .iter()
-                        .find(|wrapper| wrapper.inner.id() == offer.id());
-                    let offer = offer.cloned();
+                    // Selection owns its offer separately from pending DnD offers.
+                    let offer =
+                        super::clipboard::take_selection_offer(&mut state.data_offers, |wrapper| {
+                            wrapper.inner.id() == offer.id()
+                        });
                     state.clipboard.set_offer(offer);
                 } else {
                     state.clipboard.set_offer(None);
@@ -2963,6 +3094,17 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
         let mut state = client.borrow_mut();
 
         match (kind, event) {
+            (
+                DataSourceKind::VerifiedClipboard(token),
+                wl_data_source::Event::Send { mime_type, fd },
+            ) => {
+                state.clipboard.send_verified(token, &mime_type, fd);
+            }
+            (DataSourceKind::VerifiedClipboard(token), wl_data_source::Event::Cancelled) => {
+                state.clipboard.cancel_verified_source(token);
+                data_source.destroy();
+            }
+
             (DataSourceKind::Clipboard, wl_data_source::Event::Send { mime_type, fd }) => {
                 state.clipboard.send(mime_type, fd);
             }

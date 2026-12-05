@@ -1850,6 +1850,35 @@ impl X11Client {
         state.clipboard_item.replace(item);
     }
 
+    pub(crate) fn publish_verified_clipboard(
+        &self,
+        bytes: std::sync::Arc<[u8]>,
+        transfer: std::sync::Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> crate::linux::verified_clipboard::TransferFuture {
+        let client = self.clone();
+        let write = self
+            .0
+            .borrow()
+            .clipboard
+            .publish_verified(bytes.clone(), transfer.clone());
+        Box::pin(async move {
+            write.await?;
+            transfer.check()?;
+            let text = String::from_utf8(bytes.to_vec()).map_err(|_| {
+                crate::linux::verified_clipboard::VerifiedClipboardError::InvalidText
+            })?;
+            client.0.borrow_mut().clipboard_item = Some(gpui::ClipboardItem::new_string(text));
+            let read = client.0.borrow().clipboard.read_verified(transfer.clone());
+            read.await
+        })
+    }
+    pub(crate) fn read_verified_clipboard(
+        &self,
+        transfer: std::sync::Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> crate::linux::verified_clipboard::TransferFuture {
+        self.0.borrow().clipboard.read_verified(transfer)
+    }
+
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         state

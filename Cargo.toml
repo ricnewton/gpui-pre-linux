@@ -291,3 +291,6 @@ priority = -1
 [lints.rust.unexpected_cfgs]
 level = "allow"
 priority = 0
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.sha2]
+version = "=0.10.9"

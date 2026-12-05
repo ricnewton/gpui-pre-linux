@@ -274,6 +274,7 @@ async fn listen_for_system_power_events(
 /// registered on it once, and the current [`DisplayConnection`] adds and removes its own sources
 /// as the app switches between the display modes it allows.
 pub(crate) struct LinuxPlatform {
+    verified_clipboard: super::verified_clipboard::VerificationState,
     common: Rc<RefCell<LinuxCommon>>,
     /// The event loop, until `run` takes it.
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
@@ -320,6 +321,7 @@ impl LinuxPlatform {
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
         Self {
+            verified_clipboard: Default::default(),
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
@@ -329,6 +331,52 @@ impl LinuxPlatform {
             startup_environment: RefCell::new(Some(startup)),
             pending_mode: RefCell::new(None),
             transition_waiter: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn begin_verified_clipboard(
+        &self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> super::verified_clipboard::Result<std::sync::Arc<super::verified_clipboard::Transfer>>
+    {
+        self.verified_clipboard.begin(max_bytes, timeout)
+    }
+    pub(crate) fn verified_clipboard_is_current(&self, token: &str) -> bool {
+        self.verified_clipboard.is_current(token)
+    }
+    pub(crate) fn cancel_verified_clipboard(&self) {
+        self.verified_clipboard.cancel();
+    }
+    pub(crate) fn publish_verified_clipboard(
+        &self,
+        bytes: std::sync::Arc<[u8]>,
+        transfer: std::sync::Arc<super::verified_clipboard::Transfer>,
+    ) -> super::verified_clipboard::TransferFuture {
+        match &*self.connection.borrow() {
+            #[cfg(feature = "x11")]
+            DisplayConnection::X11(client) => client.publish_verified_clipboard(bytes, transfer),
+            #[cfg(feature = "wayland")]
+            DisplayConnection::Wayland(client) => {
+                client.publish_verified_clipboard(bytes, transfer)
+            }
+            DisplayConnection::Headless(_) => super::verified_clipboard::failed(
+                super::verified_clipboard::VerifiedClipboardError::Unavailable,
+            ),
+        }
+    }
+    pub(crate) fn read_verified_clipboard(
+        &self,
+        transfer: std::sync::Arc<super::verified_clipboard::Transfer>,
+    ) -> super::verified_clipboard::TransferFuture {
+        match &*self.connection.borrow() {
+            #[cfg(feature = "x11")]
+            DisplayConnection::X11(client) => client.read_verified_clipboard(transfer),
+            #[cfg(feature = "wayland")]
+            DisplayConnection::Wayland(client) => client.read_verified_clipboard(transfer),
+            DisplayConnection::Headless(_) => super::verified_clipboard::failed(
+                super::verified_clipboard::VerifiedClipboardError::Unavailable,
+            ),
         }
     }
 
@@ -425,6 +473,7 @@ impl LinuxPlatform {
     /// Installs `connection`, then drops the previous one outside the borrow, since dropping a
     /// connection can call back into the platform.
     fn replace_connection(&self, connection: DisplayConnection) {
+        self.cancel_verified_clipboard();
         let previous = std::mem::replace(&mut *self.connection.borrow_mut(), connection);
         drop(previous);
         // The app caches the keyboard layout, which belongs to the connection.
@@ -1093,6 +1142,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
+        self.cancel_verified_clipboard();
         self.connection.borrow().write_to_clipboard(item)
     }
 

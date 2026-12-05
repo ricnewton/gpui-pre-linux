@@ -24,7 +24,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     thread_local,
@@ -34,13 +34,13 @@ use std::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     protocol::{
         Event,
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-            PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            SelectionRequestEvent, Time, WindowClass,
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
+            EventMask, PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT,
+            SelectionNotifyEvent, SelectionRequestEvent, Time, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -49,6 +49,9 @@ use x11rb::{
 
 use gpui::{ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
+
+#[path = "clipboard_io.rs"]
+mod verified_io;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -129,6 +132,7 @@ struct Inner {
     /// The context for the thread which serves clipboard read
     /// requests coming to us.
     server: XContext,
+    verified_endpoint: Arc<verified_io::Endpoint>,
     atoms: Atoms,
 
     clipboard: Selection,
@@ -219,6 +223,7 @@ impl Inner {
 
         Ok(Self {
             display: display.to_owned(),
+            verified_endpoint: Arc::new(verified_io::Endpoint::capture(&server.conn, display)?),
             server,
             atoms,
             clipboard: Selection::default(),
@@ -308,7 +313,7 @@ impl Inner {
                     log::trace!("Clipboard TARGETS query failed with {err:?}");
                     None
                 }
-                Ok(ClipboardData { bytes, format }) => {
+                Ok(ClipboardData { bytes, format, .. }) => {
                     if format == self.atoms.ATOM {
                         let available_formats = Self::parse_formats(&bytes);
                         formats
@@ -834,6 +839,233 @@ impl Inner {
     }
 }
 
+static ACTIVE_VERIFIED_OWNERS: AtomicUsize = AtomicUsize::new(0);
+struct VerifiedOwnerPermit;
+impl Drop for VerifiedOwnerPermit {
+    fn drop(&mut self) {
+        ACTIVE_VERIFIED_OWNERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn serve_verified_owner(
+    owner: verified_io::Context,
+    endpoint: Arc<verified_io::Endpoint>,
+    atoms: Atoms,
+    bytes: Arc<[u8]>,
+) -> Result<()> {
+    loop {
+        match owner.conn.poll_for_event().map_err(into_unknown)? {
+            Some(Event::SelectionClear(_) | Event::DestroyNotify(_)) => return Ok(()),
+            Some(Event::SelectionRequest(event)) => {
+                let transfer = crate::linux::verified_clipboard::VerificationState::default()
+                    .begin(
+                        bytes.len(),
+                        crate::linux::verified_clipboard::MAX_VERIFIED_CLIPBOARD_TIME,
+                    )
+                    .map_err(into_unknown)?;
+                owner.limit(transfer);
+                let text = [atoms.UTF8_STRING, atoms.UTF8_MIME_0, atoms.UTF8_MIME_1]
+                    .contains(&event.target);
+                if event.selection == atoms.CLIPBOARD
+                    && event.property != NONE
+                    && text
+                    && bytes.len() > 64 * 1024
+                    && start_verified_incr(endpoint.clone(), atoms.INCR, event, &bytes).is_ok()
+                {
+                    owner.idle();
+                    continue;
+                }
+                let supported = event.selection == atoms.CLIPBOARD
+                    && event.property != NONE
+                    && (event.target == atoms.TARGETS || (text && bytes.len() <= 64 * 1024));
+                if supported {
+                    if event.target == atoms.TARGETS {
+                        owner
+                            .conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                event.requestor,
+                                event.property,
+                                atoms.ATOM,
+                                &[
+                                    atoms.TARGETS,
+                                    atoms.UTF8_STRING,
+                                    atoms.UTF8_MIME_0,
+                                    atoms.UTF8_MIME_1,
+                                ],
+                            )
+                            .map_err(into_unknown)?;
+                    } else {
+                        owner
+                            .conn
+                            .change_property8(
+                                PropMode::REPLACE,
+                                event.requestor,
+                                event.property,
+                                event.target,
+                                &bytes,
+                            )
+                            .map_err(into_unknown)?;
+                    }
+                }
+                owner
+                    .conn
+                    .send_event(
+                        false,
+                        event.requestor,
+                        EventMask::NO_EVENT,
+                        SelectionNotifyEvent {
+                            response_type: SELECTION_NOTIFY_EVENT,
+                            sequence: 0,
+                            time: event.time,
+                            requestor: event.requestor,
+                            selection: event.selection,
+                            target: event.target,
+                            property: if supported { event.property } else { NONE },
+                        },
+                    )
+                    .map_err(into_unknown)?;
+                owner.conn.flush().map_err(into_unknown)?;
+                owner.idle();
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
+static ACTIVE_VERIFIED_INCR: AtomicUsize = AtomicUsize::new(0);
+
+fn start_verified_incr(
+    endpoint: Arc<verified_io::Endpoint>,
+    incr_atom: Atom,
+    event: SelectionRequestEvent,
+    bytes: &[u8],
+) -> Result<()> {
+    if bytes.len() > crate::linux::verified_clipboard::MAX_VERIFIED_CLIPBOARD_BYTES {
+        return Err(Error::unknown("clipboard transfer exceeds transport limit"));
+    }
+    ACTIVE_VERIFIED_INCR
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < 4).then_some(count + 1)
+        })
+        .map_err(|_| Error::unknown("clipboard transfer capacity reached"))?;
+    let bytes = bytes.to_vec();
+    match std::thread::Builder::new()
+        .name("Clipboard INCR".into())
+        .spawn(move || {
+            let _permit = gpui_util::defer(|| {
+                ACTIVE_VERIFIED_INCR.fetch_sub(1, Ordering::AcqRel);
+            });
+            if let Err(error) = send_verified_incr(endpoint, incr_atom, event, &bytes) {
+                log::debug!("Clipboard INCR transfer failed: {error}");
+            }
+        }) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            ACTIVE_VERIFIED_INCR.fetch_sub(1, Ordering::AcqRel);
+            Err(into_unknown(error))
+        }
+    }
+}
+
+fn send_verified_incr(
+    endpoint: Arc<verified_io::Endpoint>,
+    incr_atom: Atom,
+    event: SelectionRequestEvent,
+    bytes: &[u8],
+) -> Result<()> {
+    let deadline = Instant::now() + crate::linux::verified_clipboard::MAX_VERIFIED_CLIPBOARD_TIME;
+    let transfer = crate::linux::verified_clipboard::VerificationState::default()
+        .begin(
+            bytes.len(),
+            crate::linux::verified_clipboard::MAX_VERIFIED_CLIPBOARD_TIME,
+        )
+        .map_err(into_unknown)?;
+    let sender = endpoint.connect(transfer)?;
+    sender
+        .conn
+        .change_window_attributes(
+            event.requestor,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+        )
+        .map_err(into_unknown)?
+        .check()
+        .map_err(into_unknown)?;
+    sender
+        .conn
+        .change_property32(
+            PropMode::REPLACE,
+            event.requestor,
+            event.property,
+            incr_atom,
+            &[bytes.len() as u32],
+        )
+        .map_err(into_unknown)?;
+    sender
+        .conn
+        .send_event(
+            false,
+            event.requestor,
+            EventMask::NO_EVENT,
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: event.time,
+                requestor: event.requestor,
+                selection: event.selection,
+                target: event.target,
+                property: event.property,
+            },
+        )
+        .map_err(into_unknown)?;
+    sender.conn.flush().map_err(into_unknown)?;
+    let chunk_size = sender
+        .conn
+        .maximum_request_bytes()
+        .saturating_sub(64)
+        .min(256 * 1024);
+    if chunk_size == 0 {
+        return Err(Error::unknown("X11 request limit too small"));
+    }
+    let mut offset = 0;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(Error::unknown("clipboard INCR absolute deadline"));
+        }
+        match sender.conn.poll_for_event().map_err(into_unknown)? {
+            Some(Event::PropertyNotify(deleted))
+                if deleted.window == event.requestor
+                    && deleted.atom == event.property
+                    && deleted.state == Property::DELETE =>
+            {
+                let end = (offset + chunk_size).min(bytes.len());
+                sender
+                    .conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        event.requestor,
+                        event.property,
+                        event.target,
+                        &bytes[offset..end],
+                    )
+                    .map_err(into_unknown)?;
+                sender.conn.flush().map_err(into_unknown)?;
+                if offset == bytes.len() {
+                    return Ok(());
+                }
+                offset = end;
+            }
+            Some(Event::DestroyNotify(_)) => {
+                return Err(Error::unknown("clipboard requester disappeared"));
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
 fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>> {
     fn handover_finished(clip: &Arc<Inner>, mut handover_state: MutexGuard<ManagerHandoverState>) {
         log::trace!("Finishing clipboard manager handover.");
@@ -992,6 +1224,31 @@ impl Clipboard {
             format: self.inner.atoms.UTF8_STRING,
         }];
         self.inner.write(data, selection, wait)
+    }
+
+    pub(crate) fn publish_verified(
+        &self,
+        bytes: Arc<[u8]>,
+        transfer: Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> futures::future::LocalBoxFuture<'static, crate::linux::verified_clipboard::Result<()>>
+    {
+        let inner = self.inner.clone();
+        crate::linux::verified_clipboard::worker(move || {
+            inner
+                .publish_verified(bytes, &transfer)
+                .map_err(|error| transfer.check().err().unwrap_or(error))
+        })
+    }
+    pub(crate) fn read_verified(
+        &self,
+        transfer: Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> crate::linux::verified_clipboard::TransferFuture {
+        let inner = self.inner.clone();
+        crate::linux::verified_clipboard::worker(move || {
+            inner
+                .read_verified(&transfer)
+                .map_err(|error| transfer.check().err().unwrap_or(error))
+        })
     }
 
     fn image_format_atom(&self, format: ImageFormat) -> Atom {
@@ -1284,5 +1541,332 @@ impl Error {
         Error::Unknown {
             description: message.into(),
         }
+    }
+}
+
+impl Inner {
+    fn publish_verified(
+        &self,
+        bytes: Arc<[u8]>,
+        transfer: &Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> crate::linux::verified_clipboard::Result<()> {
+        use crate::linux::verified_clipboard::{VerifiedClipboardError as E, transfer_error};
+        transfer.check()?;
+        ACTIVE_VERIFIED_OWNERS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < 4).then_some(count + 1)
+            })
+            .map_err(|_| E::Busy)?;
+        let permit = VerifiedOwnerPermit;
+        let owner = self
+            .verified_endpoint
+            .connect(transfer.clone())
+            .map_err(transfer_error)?;
+        owner
+            .conn
+            .set_selection_owner(owner.win_id, self.atoms.CLIPBOARD, Time::CURRENT_TIME)
+            .map_err(transfer_error)?
+            .check()
+            .map_err(transfer_error)?;
+        if owner
+            .conn
+            .get_selection_owner(self.atoms.CLIPBOARD)
+            .map_err(transfer_error)?
+            .reply()
+            .map_err(transfer_error)?
+            .owner
+            != owner.win_id
+        {
+            return Err(E::Replaced);
+        }
+        transfer.check()?;
+        owner.idle();
+        let endpoint = self.verified_endpoint.clone();
+        let atoms = self.atoms;
+        std::thread::Builder::new()
+            .name("Clipboard owner".into())
+            .spawn(move || {
+                let _permit = permit;
+                if let Err(error) = serve_verified_owner(owner, endpoint, atoms, bytes) {
+                    log::debug!("Verified clipboard owner ended: {error}");
+                }
+            })
+            .map_err(transfer_error)?;
+        Ok(())
+    }
+    fn read_verified(
+        &self,
+        transfer: &Arc<crate::linux::verified_clipboard::Transfer>,
+    ) -> crate::linux::verified_clipboard::Result<Vec<u8>> {
+        use crate::linux::verified_clipboard::{VerifiedClipboardError as E, transfer_error};
+        transfer.check()?;
+        // Always a fresh requester, including when this process owns CLIPBOARD.
+        let reader = self
+            .verified_endpoint
+            .connect(transfer.clone())
+            .map_err(transfer_error)?;
+        let owner = reader
+            .conn
+            .get_selection_owner(self.atoms.CLIPBOARD)
+            .map_err(transfer_error)?
+            .reply()
+            .map_err(transfer_error)?
+            .owner;
+        if owner == NONE {
+            return Err(E::Unavailable);
+        }
+        let property = self.atoms.ARBOARD_CLIPBOARD;
+        reader
+            .conn
+            .convert_selection(
+                reader.win_id,
+                self.atoms.CLIPBOARD,
+                self.atoms.UTF8_STRING,
+                property,
+                Time::CURRENT_TIME,
+            )
+            .map_err(transfer_error)?;
+        reader.conn.flush().map_err(transfer_error)?;
+        let mut bytes = Vec::new();
+        let mut incremental = false;
+        loop {
+            transfer.check()?;
+            let Some(event) = reader.conn.poll_for_event().map_err(transfer_error)? else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            let initial = match event {
+                Event::SelectionNotify(event)
+                    if event.requestor == reader.win_id
+                        && event.selection == self.atoms.CLIPBOARD =>
+                {
+                    if event.property == NONE
+                        || event.target != self.atoms.UTF8_STRING
+                        || event.property != property
+                    {
+                        return Err(E::Unavailable);
+                    }
+                    if incremental {
+                        return Err(E::Transfer("duplicate selection notification".into()));
+                    }
+                    true
+                }
+                Event::PropertyNotify(event)
+                    if incremental
+                        && event.window == reader.win_id
+                        && event.atom == property
+                        && event.state == Property::NEW_VALUE =>
+                {
+                    false
+                }
+                _ => continue,
+            };
+            // Never ask the X server to allocate an unbounded property reply.
+            let remaining = transfer.max_bytes.saturating_sub(bytes.len());
+            let words =
+                u32::try_from(remaining.div_ceil(4).saturating_add(1)).map_err(|_| E::TooLarge)?;
+            let reply = reader
+                .conn
+                .get_property(
+                    true,
+                    reader.win_id,
+                    property,
+                    AtomEnum::ANY,
+                    0,
+                    words.max(1),
+                )
+                .map_err(transfer_error)?
+                .reply()
+                .map_err(transfer_error)?;
+            transfer.check()?;
+            if reply.bytes_after != 0 {
+                return Err(E::TooLarge);
+            }
+            if initial && reply.type_ == self.atoms.INCR {
+                let advertised = reply
+                    .value32()
+                    .and_then(|mut v| v.next())
+                    .ok_or_else(|| E::Transfer("invalid INCR size".into()))?
+                    as usize;
+                if advertised > transfer.max_bytes {
+                    return Err(E::TooLarge);
+                }
+                incremental = true;
+                // GetProperty(delete=true) already acknowledged the INCR header.
+                // A second delete could discard the sender's first data chunk.
+                reader.conn.flush().map_err(transfer_error)?;
+                continue;
+            }
+            if reply.type_ != self.atoms.UTF8_STRING || reply.format != 8 {
+                return Err(E::InvalidText);
+            }
+            let done = !incremental || reply.value.is_empty();
+            transfer.append(&mut bytes, &reply.value)?;
+            reader.conn.flush().map_err(transfer_error)?;
+            if done {
+                let current = reader
+                    .conn
+                    .get_selection_owner(self.atoms.CLIPBOARD)
+                    .map_err(transfer_error)?
+                    .reply()
+                    .map_err(transfer_error)?
+                    .owner;
+                if current != owner {
+                    return Err(E::Replaced);
+                }
+                transfer.check()?;
+                std::str::from_utf8(&bytes).map_err(|_| E::InvalidText)?;
+                return Ok(bytes);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod verified_transport_tests {
+    use super::*;
+    use crate::linux::verified_clipboard::{VerificationState, VerifiedClipboardError};
+
+    #[test]
+    #[ignore = "requires an explicitly owned private X11 display and Xvfb PID"]
+    fn verified_paused_server_setup_and_reply_are_bounded_without_worker_leaks() {
+        let display =
+            std::env::var("LASERCRAFT_PRIVATE_TEST_DISPLAY").expect("owned display required");
+        assert_eq!(std::env::var("DISPLAY").unwrap(), display);
+        let pid: i32 = std::env::var("LASERCRAFT_PRIVATE_XVFB_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        assert_eq!(command.split(|byte| *byte == 0).next(), Some(&b"Xvfb"[..]));
+        let clipboard = Clipboard::new(&display).unwrap();
+        let state = VerificationState::default();
+        let first = state.begin(5, Duration::from_secs(2)).unwrap();
+        smol::block_on(clipboard.publish_verified(Arc::from(&b"first"[..]), first.clone()))
+            .unwrap();
+        first.finish();
+        let reply_transfer = state.begin(16, Duration::from_millis(300)).unwrap();
+        let existing_connection = clipboard
+            .inner
+            .verified_endpoint
+            .connect(reply_transfer.clone())
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let resume = gpui_util::defer(|| unsafe {
+            libc::kill(pid, libc::SIGCONT);
+        });
+        let start = Instant::now();
+        assert!(
+            existing_connection
+                .conn
+                .get_selection_owner(clipboard.inner.atoms.CLIPBOARD)
+                .unwrap()
+                .reply()
+                .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            reply_transfer.check(),
+            Err(VerifiedClipboardError::Deadline)
+        );
+        reply_transfer.finish();
+        let cancelled = state.begin(6, Duration::from_secs(5)).unwrap();
+        let cancellation = cancelled.clone();
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancellation.cancel();
+        });
+        let start = Instant::now();
+        assert_eq!(
+            smol::block_on(
+                clipboard.publish_verified(Arc::from(&b"second"[..]), cancelled.clone())
+            ),
+            Err(VerifiedClipboardError::Cancelled)
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        cancelled.finish();
+        cancel.join().unwrap();
+        for _ in 0..3 {
+            let transfer = state.begin(6, Duration::from_millis(300)).unwrap();
+            let start = Instant::now();
+            assert_eq!(
+                smol::block_on(
+                    clipboard.publish_verified(Arc::from(&b"second"[..]), transfer.clone())
+                ),
+                Err(VerifiedClipboardError::Deadline)
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+            transfer.finish();
+            let wait = Instant::now();
+            while crate::linux::verified_clipboard::active_worker_count() != 0
+                && wait.elapsed() < Duration::from_millis(100)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(crate::linux::verified_clipboard::active_worker_count(), 0);
+            assert_eq!(ACTIVE_VERIFIED_OWNERS.load(Ordering::Acquire), 1);
+        }
+        drop(resume);
+        let retained = state.begin(5, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            smol::block_on(clipboard.read_verified(retained.clone())).unwrap(),
+            b"first"
+        );
+        retained.finish();
+        let fresh = state.begin(5, Duration::from_secs(2)).unwrap();
+        smol::block_on(clipboard.publish_verified(Arc::from(&b"third"[..]), fresh.clone()))
+            .unwrap();
+        assert_eq!(
+            smol::block_on(clipboard.read_verified(fresh)).unwrap(),
+            b"third"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly owned private X11 display"]
+    fn verified_second_write_server_failure_never_acknowledges_prior_owner() {
+        let display =
+            std::env::var("LASERCRAFT_PRIVATE_TEST_DISPLAY").expect("owned display required");
+        assert_eq!(std::env::var("DISPLAY").unwrap(), display);
+        let clipboard = Clipboard::new(&display).unwrap();
+        let state = VerificationState::default();
+        let first = state.begin(5, Duration::from_secs(2)).unwrap();
+        smol::block_on(clipboard.publish_verified(Arc::from(&b"first"[..]), first.clone()))
+            .unwrap();
+        assert_eq!(
+            smol::block_on(clipboard.read_verified(first.clone())).unwrap(),
+            b"first"
+        );
+        first.finish();
+        // A second real checked request is rejected by the server. Its failed
+        // request cannot inherit the first publication's acknowledgement.
+        let second = state.begin(6, Duration::from_secs(2)).unwrap();
+        let request = clipboard
+            .inner
+            .verified_endpoint
+            .connect(second.clone())
+            .unwrap();
+        request
+            .conn
+            .destroy_window(request.win_id)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(
+            request
+                .conn
+                .set_selection_owner(
+                    request.win_id,
+                    clipboard.inner.atoms.CLIPBOARD,
+                    Time::CURRENT_TIME
+                )
+                .unwrap()
+                .check()
+                .is_err()
+        );
+        assert_eq!(
+            smol::block_on(clipboard.read_verified(second)).unwrap(),
+            b"first"
+        );
     }
 }

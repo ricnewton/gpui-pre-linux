@@ -6,6 +6,7 @@ mod platform;
 mod system_notifications;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;
+pub(crate) mod verified_clipboard;
 #[cfg(feature = "wayland")]
 mod wayland;
 #[cfg(feature = "x11")]
@@ -49,4 +50,18 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
 /// display server. Set another initial mode with [`gpui::Application::with_windowing`].
 pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
+}
+
+/// Creates the normal Linux platform with opt-in verified artwork clipboard transport.
+pub fn linux_platform_with_verified_clipboard(
+    allowed_modes: WindowingModes,
+) -> (
+    Rc<dyn gpui::Platform>,
+    verified_clipboard::VerifiedClipboardHandle,
+) {
+    let platform = Rc::new(LinuxPlatform::new(allowed_modes));
+    let handle = verified_clipboard::VerifiedClipboardHandle {
+        platform: Rc::downgrade(&platform),
+    };
+    (platform, handle)
 }
