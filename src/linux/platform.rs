@@ -1723,7 +1723,7 @@ mod tests {
         ),);
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[cfg(all(feature = "test-support", any(feature = "wayland", feature = "x11")))]
     mod idle_sleep_prevention {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
