@@ -31,6 +31,21 @@ use std::rc::Rc;
 
 use gpui::WindowingModes;
 
+/// Validated startup ceiling for Linux background workers. Does not resize other pools.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BackgroundThreadLimit(usize);
+impl BackgroundThreadLimit {
+    pub fn new(threads: usize) -> Result<Self, &'static str> {
+        if threads < 2 {
+            return Err("Linux background worker ceiling must be at least two");
+        }
+        Ok(Self(threads))
+    }
+    pub(crate) fn get(self) -> usize {
+        self.0
+    }
+}
+
 /// Returns the default platform implementation for the current OS.
 ///
 /// A windowed platform connects to the display server the process environment names, or starts
@@ -60,6 +75,25 @@ pub fn linux_platform_with_verified_clipboard(
     verified_clipboard::VerifiedClipboardHandle,
 ) {
     let platform = Rc::new(LinuxPlatform::new(allowed_modes));
+    let handle = verified_clipboard::VerifiedClipboardHandle {
+        platform: Rc::downgrade(&platform),
+    };
+    (platform, handle)
+}
+
+/// Opt-in worker ceiling; the ordinary application factories preserve default sizing.
+/// Blocking jobs still occupy workers, so callers must qualify their task workload.
+pub fn linux_platform_with_verified_clipboard_and_background_limit(
+    allowed_modes: WindowingModes,
+    limit: BackgroundThreadLimit,
+) -> (
+    Rc<dyn gpui::Platform>,
+    verified_clipboard::VerifiedClipboardHandle,
+) {
+    let platform = Rc::new(LinuxPlatform::new_with_background_limit(
+        allowed_modes,
+        Some(limit),
+    ));
     let handle = verified_clipboard::VerifiedClipboardHandle {
         platform: Rc::downgrade(&platform),
     };

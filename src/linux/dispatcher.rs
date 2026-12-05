@@ -27,11 +27,25 @@ pub(crate) struct LinuxDispatcher {
 
 const MIN_THREADS: usize = 2;
 
+fn worker_count(available: usize, limit: Option<super::BackgroundThreadLimit>) -> usize {
+    let default = available.max(MIN_THREADS);
+    limit.map_or(default, |limit| default.min(limit.get()))
+}
+
 impl LinuxDispatcher {
-    pub fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
+    pub fn new(
+        main_sender: PriorityQueueCalloopSender<RunnableVariant>,
+        limit: Option<super::BackgroundThreadLimit>,
+    ) -> Self {
+        let available = std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get());
+        Self::with_thread_count(main_sender, worker_count(available, limit))
+    }
+
+    fn with_thread_count(
+        main_sender: PriorityQueueCalloopSender<RunnableVariant>,
+        thread_count: usize,
+    ) -> Self {
         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
-        let thread_count =
-            std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
 
         let mut background_threads = (0..thread_count)
             .map(|i| {
@@ -312,6 +326,150 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_worker_ceiling_preserves_default_and_minimum() {
+        use super::super::BackgroundThreadLimit;
+        assert!(BackgroundThreadLimit::new(0).is_err());
+        assert!(BackgroundThreadLimit::new(1).is_err());
+        let four = Some(BackgroundThreadLimit::new(4).unwrap());
+        for (available, expected) in [(1, 2), (2, 2), (4, 4), (32, 4)] {
+            assert_eq!(worker_count(available, four), expected);
+            assert_eq!(worker_count(available, None), available.max(2));
+        }
+    }
+
+    #[test]
+    fn four_workers_progress_while_two_jobs_are_held_and_all_threads_join() {
+        use std::sync::{Arc, mpsc};
+        let (main_sender, _main_receiver) = PriorityQueueCalloopReceiver::new();
+        let dispatcher = Arc::new(LinuxDispatcher::with_thread_count(main_sender, 4));
+        let executor = gpui::BackgroundExecutor::new(dispatcher.clone());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut releases = Vec::new();
+        for index in 0..2 {
+            let (release_tx, release_rx) = mpsc::channel();
+            releases.push(release_tx);
+            let entered = entered_tx.clone();
+            let done = done_tx.clone();
+            executor
+                .spawn(async move {
+                    entered.send((index, thread::current().id())).unwrap();
+                    let _ = release_rx.recv();
+                    done.send(index).unwrap();
+                })
+                .detach();
+        }
+        let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let first = entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let second = entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_ne!(first.0, second.0);
+            assert_ne!(first.1, second.1);
+            let (progress_tx, progress_rx) = mpsc::channel();
+            executor
+                .spawn(async move {
+                    let _ = progress_tx.send(thread::current().id());
+                })
+                .detach();
+            let progress = progress_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_ne!(progress, first.1);
+            assert_ne!(progress, second.1);
+            assert!(
+                done_rx.try_recv().is_err(),
+                "held jobs must not have been released"
+            );
+            println!("held={first:?},{second:?}; independent_progress={progress:?}");
+        }));
+        // Release every held job even when the progress assertion fails, before any join.
+        for release in releases {
+            let _ = release.send(());
+        }
+        let mut completed = vec![
+            done_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            done_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        ];
+        completed.sort_unstable();
+        assert_eq!(completed, vec![0, 1]);
+        drop(executor);
+        let mut dispatcher = match Arc::try_unwrap(dispatcher) {
+            Ok(dispatcher) => dispatcher,
+            Err(_) => panic!("executor retained dispatcher after task completion"),
+        };
+        let handles = std::mem::take(&mut dispatcher._background_threads);
+        let count = handles.len();
+        drop(dispatcher); // Close both queues before joining, without changing production Drop.
+        let joined = handles
+            .into_iter()
+            .map(|handle| handle.join())
+            .collect::<Vec<_>>();
+        assert!(
+            joined.iter().all(Result::is_ok),
+            "every owned thread joined; a worker panicked"
+        );
+        println!("released=[0,1]; joined_threads={count}");
+        if let Err(panic) = proof {
+            std::panic::resume_unwind(panic);
+        }
+        assert_eq!(count, 5, "four workers plus timer");
+        println!("released=[0,1]; joined_workers=4; joined_timer=1");
+    }
+
+    #[test]
+    fn two_worker_ceiling_queues_then_completes_after_explicit_release() {
+        use std::sync::{Arc, mpsc};
+        let (main_sender, _main_receiver) = PriorityQueueCalloopReceiver::new();
+        let dispatcher = Arc::new(LinuxDispatcher::with_thread_count(main_sender, 2));
+        let executor = gpui::BackgroundExecutor::new(dispatcher.clone());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let mut releases = Vec::new();
+        for index in 0..2 {
+            let (tx, rx) = mpsc::channel();
+            releases.push(tx);
+            let entered = entered_tx.clone();
+            executor
+                .spawn(async move {
+                    entered.send(index).unwrap();
+                    let _ = rx.recv();
+                })
+                .detach();
+        }
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let a = entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let b = entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_ne!(a, b);
+            executor
+                .spawn(async move {
+                    let _ = progress_tx.send(());
+                })
+                .detach();
+            assert!(progress_rx.try_recv().is_err(), "both workers are held");
+        }));
+        for release in releases {
+            let _ = release.send(());
+        }
+        let progress = progress_rx.recv_timeout(Duration::from_secs(3));
+        drop(executor);
+        let mut dispatcher = match Arc::try_unwrap(dispatcher) {
+            Ok(dispatcher) => dispatcher,
+            Err(_) => panic!("executor retained dispatcher"),
+        };
+        let handles = std::mem::take(&mut dispatcher._background_threads);
+        let count = handles.len();
+        drop(dispatcher);
+        let joined = handles
+            .into_iter()
+            .map(|handle| handle.join())
+            .collect::<Vec<_>>();
+        assert!(joined.iter().all(Result::is_ok));
+        println!("two held jobs released; queued progress={progress:?}; joined_threads={count}");
+        if let Err(panic) = proof {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(progress.is_ok());
+        assert_eq!(count, 3);
+    }
 
     #[test]
     fn calloop_works() {

@@ -113,6 +113,7 @@ pub(crate) struct LinuxCommon {
 impl LinuxCommon {
     pub fn new(
         signal: LoopSignal,
+        background_limit: Option<super::BackgroundThreadLimit>,
     ) -> (
         Self,
         PriorityQueueCalloopReceiver<RunnableVariant>,
@@ -128,7 +129,7 @@ impl LinuxCommon {
 
         let callbacks = PlatformHandlers::default();
 
-        let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
+        let dispatcher = Arc::new(LinuxDispatcher::new(main_sender, background_limit));
 
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
 
@@ -308,6 +309,13 @@ struct StartupEnvironment {
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
+        Self::new_with_background_limit(allowed_modes, None)
+    }
+
+    pub(crate) fn new_with_background_limit(
+        allowed_modes: WindowingModes,
+        background_limit: Option<super::BackgroundThreadLimit>,
+    ) -> Self {
         let startup = StartupEnvironment {
             #[cfg(feature = "wayland")]
             activation_token: crate::linux::take_startup_activation_token_from_environment(),
@@ -315,7 +323,8 @@ impl LinuxPlatform {
             wayland_socket: crate::linux::take_wayland_socket_from_environment(),
         };
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
-        let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
+        let (common, main_receiver, power_receiver) =
+            LinuxCommon::new(event_loop.get_signal(), background_limit);
         let common = Rc::new(RefCell::new(common));
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
