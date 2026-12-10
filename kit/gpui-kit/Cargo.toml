@@ -1,0 +1,24 @@
+# PROTOTYPE (issue #135): gpui-kit 0.7.1 facade, vendored from crates.io
+# (Apache-2.0, longbridge/gpui-kit) and re-pointed at the official gpui 0.3.0
+# crates. Only the parts Lasercraft uses: no gpui-component, no assets.
+[package]
+edition = "2024"
+name = "gpui-kit"
+version = "0.7.1"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+test = false
+doctest = false
+name = "gpui_kit"
+path = "src/lib.rs"
+
+[features]
+default = []
+test-support = ["gpui/test-support", "gpui_platform/test-support", "gpui-base/test-support"]
+
+[dependencies]
+gpui = { version = "=0.3.0" }
+gpui-base = { path = "../gpui-base" }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
