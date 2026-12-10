@@ -11,7 +11,7 @@
 
 [package]
 edition = "2024"
-name = "gpui-pre-linux"
+name = "lasercraft-gpui-linux"
 version = "0.3.8"
 build = false
 publish = true
@@ -20,10 +20,11 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Zed's `gpui_linux` crate (gpui-pre snapshot of zed@279fe07)"
+description = "Lasercraft's patched fork of gpui-pre-linux (Zed's `gpui_linux` crate, gpui-pre snapshot of zed@279fe07): verified clipboard transport, worker ceiling, XInput2 FP16.16 fix"
 readme = false
 license = "Apache-2.0"
-repository = "https://github.com/zed-industries/zed"
+repository = "https://github.com/ricnewton/gpui-pre-linux"
+exclude = ["Cargo.toml.orig"]
 resolver = "2"
 
 [package.metadata.cargo-shear]
